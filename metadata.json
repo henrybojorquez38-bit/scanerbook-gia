@@ -1,0 +1,6 @@
+{
+  "name": "scanerbook GIA",
+  "description": "GIA es la IA oficial de Scaner; es el libro de la IA de Scaner. Librería cibernética con historial de lectura, PDF, compartir y lectura por voz, sección Librería BIO-ADN-CMH-IA y Nuestras investigaciones.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,186 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *, .obsidian, .obsidian *, .terminal, .terminal *, .cyber-matrix, .cyber-matrix *));
+
+@layer base {
+  :root {
+    --wiki-bg: #ffffff;
+    --wiki-surface: #f8f9fa;
+    --wiki-surface-alt: #eaecf0;
+    --wiki-border: #c8ccd1;
+    --wiki-border-light: #eaecf0;
+    --wiki-text: #202122;
+    --wiki-text-muted: #54595d;
+    --wiki-accent: #3366cc;
+    --wiki-accent-hover: #2a4b8d;
+    --wiki-accent-fg: #ffffff;
+    --wiki-link: var(--wiki-accent);
+    --wiki-link-hover: var(--wiki-accent-hover);
+    --wiki-highlight: #fef6d8;
+    --wiki-banner: #f8f9fa;
+    --wiki-radius: 0.375rem;
+  }
+
+  .dark {
+    --wiki-bg: #101418;
+    --wiki-surface: #181c22;
+    --wiki-surface-alt: #222831;
+    --wiki-border: #3a414a;
+    --wiki-border-light: #272d35;
+    --wiki-text: #eaecf0;
+    --wiki-text-muted: #a2a9b1;
+    --wiki-accent: #6b9eff;
+    --wiki-accent-hover: #8fb6ff;
+    --wiki-accent-fg: #0b1120;
+    --wiki-link: var(--wiki-accent);
+    --wiki-link-hover: var(--wiki-accent-hover);
+    --wiki-highlight: #362e13;
+    --wiki-banner: #161b21;
+  }
+
+  .sepia {
+    --wiki-bg: #fbf7ef;
+    --wiki-surface: #f3ecde;
+    --wiki-surface-alt: #e9dfc9;
+    --wiki-border: #d4c6ab;
+    --wiki-border-light: #e5dac3;
+    --wiki-text: #2a241b;
+    --wiki-text-muted: #655947;
+    --wiki-accent: #2b549a;
+    --wiki-accent-hover: #1e3e76;
+    --wiki-accent-fg: #ffffff;
+    --wiki-link: var(--wiki-accent);
+    --wiki-link-hover: var(--wiki-accent-hover);
+    --wiki-highlight: #f2e1ab;
+    --wiki-banner: #f3ecde;
+  }
+
+  .obsidian {
+    --wiki-bg: #060913;
+    --wiki-surface: #0b1120;
+    --wiki-surface-alt: #131c31;
+    --wiki-border: #1e293b;
+    --wiki-border-light: #162033;
+    --wiki-text: #f1f5f9;
+    --wiki-text-muted: #94a3b8;
+    --wiki-accent: #38bdf8;
+    --wiki-accent-hover: #7dd3fc;
+    --wiki-accent-fg: #060913;
+    --wiki-link: var(--wiki-accent);
+    --wiki-link-hover: var(--wiki-accent-hover);
+    --wiki-highlight: #162a42;
+    --wiki-banner: #0b1120;
+  }
+
+  .terminal {
+    --wiki-bg: #050505;
+    --wiki-surface: #0a0d0a;
+    --wiki-surface-alt: #111911;
+    --wiki-border: #1f3d24;
+    --wiki-border-light: #142818;
+    --wiki-text: #e6f4ea;
+    --wiki-text-muted: #8ab894;
+    --wiki-accent: #22c55e;
+    --wiki-accent-hover: #4ade80;
+    --wiki-accent-fg: #041208;
+    --wiki-link: var(--wiki-accent);
+    --wiki-link-hover: var(--wiki-accent-hover);
+    --wiki-highlight: #122d18;
+    --wiki-banner: #080b08;
+    --wiki-radius: 0.125rem;
+  }
+
+  .cyber-matrix {
+    --wiki-bg: #030208;
+    --wiki-surface: rgba(10, 8, 22, 0.86);
+    --wiki-surface-alt: rgba(18, 14, 38, 0.92);
+    --wiki-border: rgba(0, 245, 196, 0.35);
+    --wiki-border-light: rgba(56, 189, 248, 0.24);
+    --wiki-text: #00f5c4; /* Letras en verde ciat neón de alta legibilidad */
+    --wiki-text-muted: #5eead4; /* Verde cian atenuado */
+    --wiki-accent: #00f5c4;
+    --wiki-accent-hover: #34d399;
+    --wiki-accent-fg: #030208;
+    --wiki-link: #38bdf8;
+    --wiki-link-hover: #fbbf24; /* Resplandor dorado al pasar el cursor */
+    --wiki-highlight: rgba(0, 245, 196, 0.25);
+    --wiki-banner: rgba(12, 9, 28, 0.94);
+    --wiki-radius: 0.375rem;
+  }
+
+  /* Aura dorada celestial en la parte superior del fondo */
+  .golden-aura-top {
+    background: radial-gradient(
+      ellipse 80% 320px at 50% 0%,
+      rgba(251, 191, 36, 0.38) 0%,
+      rgba(245, 158, 11, 0.22) 42%,
+      rgba(217, 119, 6, 0.08) 72%,
+      transparent 100%
+    );
+  }
+
+  html {
+    scroll-behavior: smooth;
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    background-color: var(--wiki-bg);
+    color: var(--wiki-text);
+  }
+
+  body {
+    background-color: var(--wiki-bg);
+    color: var(--wiki-text);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+.font-wiki-serif {
+  font-family: 'Playfair Display', Georgia, 'Times New Roman', serif;
+}
+
+.font-wiki-sans {
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+.font-wiki-mono {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+}
+
+/* Citation jump flash */
+@keyframes ref-flash {
+  0% {
+    background-color: var(--wiki-highlight);
+  }
+  70% {
+    background-color: var(--wiki-highlight);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.ref-highlighted {
+  animation: ref-flash 2.4s ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+  .print-expand {
+    display: block !important;
+  }
+}
