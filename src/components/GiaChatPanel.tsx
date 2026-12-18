@@ -9,6 +9,7 @@ import {
   Loader2,
   Copy,
   Check,
+  RefreshCw,
 } from 'lucide-react';
 
 export interface GiaChatMessage {
@@ -40,11 +41,39 @@ const QUICK_PROMPTS = [
   '¿Quién fue Taurus do Brasil?',
 ];
 
-function createSessionId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
+const STREAM_IDLE_TIMEOUT_MS = 35000;
+
+function formatReadableSpanishError(err: unknown): string {
+  if (err instanceof DOMException && err.name === 'AbortError') {
+    return 'La conexión con GIA tardó demasiado en responder (se reintentó automáticamente). Por favor, inténtalo de nuevo.';
   }
-  return `gia-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes('failed to fetch') ||
+    lower.includes('networkerror') ||
+    lower.includes('load failed') ||
+    lower.includes('err_network')
+  ) {
+    return 'No se pudo conectar con el servicio de GIA en este momento (se realizó un reintento automático). Verifica tu conexión o vuelve a intentarlo en unos segundos.';
+  }
+  return raw || 'Ocurrió un error inesperado al consultar a GIA.';
+}
+
+function isTransientFailure(status: number | null, err: unknown): boolean {
+  if (status !== null) {
+    return status === 408 || status === 429 || status === 502 || status === 503 || status === 504;
+  }
+  if (err instanceof DOMException && err.name === 'AbortError') {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message.toLowerCase() : '';
+  return (
+    msg.includes('failed to fetch') ||
+    msg.includes('network') ||
+    msg.includes('load failed') ||
+    msg.includes('timeout')
+  );
 }
 
 export const GiaChatPanel: React.FC<GiaChatPanelProps> = ({
@@ -57,8 +86,9 @@ export const GiaChatPanel: React.FC<GiaChatPanelProps> = ({
   const [messages, setMessages] = useState<GiaChatMessage[]>([INITIAL_WELCOME_MESSAGE]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [isRetrying, setIsRetrying] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [sessionId, setSessionId] = useState<string>(() => createSessionId());
+  const [lastFailedText, setLastFailedText] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -81,65 +111,219 @@ export const GiaChatPanel: React.FC<GiaChatPanelProps> = ({
     return () => document.removeEventListener('keydown', handleEsc);
   }, [isOpen, onClose]);
 
-  const sendMessage = async (textToSend: string) => {
+  const requestGiaReplyWithStream = async (
+    trimmed: string,
+    historyForServer: { role: 'user' | 'assistant'; text: string }[],
+    onChunk: (partialText: string) => void
+  ): Promise<string> => {
+    const attemptOnce = async (): Promise<string> => {
+      const controller = new AbortController();
+      let timeoutId = window.setTimeout(() => controller.abort(), STREAM_IDLE_TIMEOUT_MS);
+
+      const resetIdleTimeout = () => {
+        window.clearTimeout(timeoutId);
+        timeoutId = window.setTimeout(() => controller.abort(), STREAM_IDLE_TIMEOUT_MS);
+      };
+
+      let receivedAnyText = false;
+
+      try {
+        const response = await fetch('/api/gia-chat', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream, application/json',
+          },
+          credentials: 'same-origin',
+          cache: 'no-store',
+          signal: controller.signal,
+          body: JSON.stringify({
+            message: trimmed,
+            history: historyForServer,
+            stream: true,
+            contextArticleTitle: activeArticleTitle,
+          }),
+        });
+
+        const contentType = response.headers.get('content-type') || '';
+
+        if (!response.ok) {
+          const data = (await response.json().catch(() => ({}))) as { error?: string };
+          const err = new Error(
+            data.error || `El servidor de GIA respondió con código ${response.status}.`
+          );
+          (err as Error & { httpStatus?: number }).httpStatus = response.status;
+          throw err;
+        }
+
+        // Fallback if proxy or server returned plain JSON instead of SSE
+        if (!contentType.includes('text/event-stream') || !response.body) {
+          const data = (await response.json().catch(() => ({}))) as {
+            reply?: string;
+            error?: string;
+          };
+          if (!data.reply) {
+            throw new Error(data.error || 'GIA no devolvió respuesta en esta solicitud.');
+          }
+          onChunk(data.reply);
+          return data.reply;
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let accumulated = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          resetIdleTimeout();
+          buffer += decoder.decode(value, { stream: true });
+
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() ?? '';
+
+          for (const line of lines) {
+            const trimmedLine = line.trim();
+            if (!trimmedLine || trimmedLine.startsWith(':')) continue;
+            if (!trimmedLine.startsWith('data:')) continue;
+
+            const jsonPart = trimmedLine.slice(5).trim();
+            if (!jsonPart) continue;
+
+            const evt = JSON.parse(jsonPart) as {
+              type?: string;
+              text?: string;
+              error?: string;
+            };
+
+            if (evt.type === 'delta' && evt.text) {
+              receivedAnyText = true;
+              accumulated += evt.text;
+              onChunk(accumulated);
+            } else if (evt.type === 'error') {
+              throw new Error(evt.error || 'Error al generar respuesta en GIA.');
+            }
+          }
+        }
+
+        if (!accumulated.trim()) {
+          throw new Error('GIA no devolvió texto en esta respuesta. Inténtalo de nuevo.');
+        }
+
+        return accumulated;
+      } catch (err) {
+        if (receivedAnyText) {
+          (err as Error & { partialReceived?: boolean }).partialReceived = true;
+        }
+        throw err;
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
+    };
+
+    // 1 initial attempt + 1 automatic retry if transient failure happens before output starts
+    let lastError: unknown = null;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        if (attempt === 2) {
+          setIsRetrying(true);
+          await new Promise((resolve) => setTimeout(resolve, 650));
+        }
+        return await attemptOnce();
+      } catch (err) {
+        lastError = err;
+        const meta = err as { httpStatus?: number; partialReceived?: boolean };
+        const status = typeof meta.httpStatus === 'number' ? meta.httpStatus : null;
+        if (
+          attempt === 1 &&
+          !meta.partialReceived &&
+          isTransientFailure(status, err)
+        ) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw lastError ?? new Error('No se pudo obtener respuesta de GIA.');
+  };
+
+  const sendMessage = async (textToSend: string, options?: { skipAppendUser?: boolean }) => {
     const trimmed = textToSend.trim();
     if (!trimmed || isLoading) return;
 
     setErrorMsg(null);
-    const userMsg: GiaChatMessage = {
-      id: `user-${Date.now()}`,
-      role: 'user',
-      text: trimmed,
-      timestamp: Date.now(),
-    };
+    setLastFailedText(null);
+    setIsRetrying(false);
 
     const historyForServer = messages
-      .filter((m) => m.id !== 'gia-welcome')
+      .filter((m) => m.id !== 'gia-welcome' && m.text.trim().length > 0)
       .slice(-10)
       .map((m) => ({ role: m.role, text: m.text }));
 
-    setMessages((prev) => [...prev, userMsg]);
-    setInput('');
+    if (!options?.skipAppendUser) {
+      const userMsg: GiaChatMessage = {
+        id: `user-${Date.now()}`,
+        role: 'user',
+        text: trimmed,
+        timestamp: Date.now(),
+      };
+      setMessages((prev) => [...prev, userMsg]);
+      setInput('');
+    }
+
+    const assistantId = `gia-${Date.now()}`;
     setIsLoading(true);
 
     try {
-      const response = await fetch('/api/gia-chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: trimmed,
-          history: historyForServer,
-          sessionId,
-          contextArticleTitle: activeArticleTitle,
-        }),
+      const finalReply = await requestGiaReplyWithStream(
+        trimmed,
+        historyForServer,
+        (partialText) => {
+          setMessages((prev) => {
+            const exists = prev.some((m) => m.id === assistantId);
+            if (exists) {
+              return prev.map((m) =>
+                m.id === assistantId ? { ...m, text: partialText } : m
+              );
+            }
+            return [
+              ...prev,
+              {
+                id: assistantId,
+                role: 'assistant',
+                text: partialText,
+                timestamp: Date.now(),
+              },
+            ];
+          });
+        }
+      );
+
+      setMessages((prev) => {
+        const exists = prev.some((m) => m.id === assistantId);
+        if (exists) {
+          return prev.map((m) =>
+            m.id === assistantId ? { ...m, text: finalReply } : m
+          );
+        }
+        return [
+          ...prev,
+          {
+            id: assistantId,
+            role: 'assistant',
+            text: finalReply,
+            timestamp: Date.now(),
+          },
+        ];
       });
-
-      const data = (await response.json().catch(() => ({}))) as {
-        reply?: string;
-        error?: string;
-      };
-
-      if (!response.ok || !data.reply) {
-        throw new Error(
-          data.error || 'No se pudo obtener respuesta de GIA en este momento.'
-        );
-      }
-
-      const assistantMsg: GiaChatMessage = {
-        id: `gia-${Date.now()}`,
-        role: 'assistant',
-        text: data.reply,
-        timestamp: Date.now(),
-      };
-      setMessages((prev) => [...prev, assistantMsg]);
     } catch (err) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Error de conexión al consultar a GIA.';
-      setErrorMsg(msg);
+      setErrorMsg(formatReadableSpanishError(err));
+      setLastFailedText(trimmed);
     } finally {
       setIsLoading(false);
+      setIsRetrying(false);
     }
   };
 
@@ -157,8 +341,9 @@ export const GiaChatPanel: React.FC<GiaChatPanelProps> = ({
 
   const handleReset = () => {
     setMessages([{ ...INITIAL_WELCOME_MESSAGE, timestamp: Date.now() }]);
-    setSessionId(createSessionId());
     setErrorMsg(null);
+    setLastFailedText(null);
+    setIsRetrying(false);
     setInput('');
     inputRef.current?.focus();
   };
@@ -324,7 +509,11 @@ export const GiaChatPanel: React.FC<GiaChatPanelProps> = ({
               <div className="flex items-start">
                 <div className="inline-flex items-center gap-2 rounded-xl rounded-bl-sm border border-[var(--wiki-border)] bg-[var(--wiki-surface)] px-3.5 py-2.5 text-xs text-[var(--wiki-text-muted)]">
                   <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--wiki-accent)]" aria-hidden="true" />
-                  <span>GIA está escribiendo...</span>
+                  <span>
+                    {isRetrying
+                      ? 'Reintentando conexión con GIA...'
+                      : 'GIA está escribiendo...'}
+                  </span>
                 </div>
               </div>
             )}
@@ -332,11 +521,21 @@ export const GiaChatPanel: React.FC<GiaChatPanelProps> = ({
             {errorMsg && (
               <div
                 role="alert"
-                className="flex items-start gap-2 rounded-lg border border-red-500/45 bg-red-500/10 px-3 py-2.5 text-xs text-red-300"
+                className="flex items-start gap-2 rounded-lg border border-red-500/45 bg-red-500/10 px-3 py-2.5 text-xs text-red-200"
               >
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" aria-hidden="true" />
-                <div className="space-y-1">
+                <div className="space-y-2 min-w-0 flex-1">
                   <p className="leading-relaxed">{errorMsg}</p>
+                  {lastFailedText && (
+                    <button
+                      type="button"
+                      onClick={() => void sendMessage(lastFailedText, { skipAppendUser: true })}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-red-400/50 bg-red-500/20 hover:bg-red-500/30 text-[11px] font-semibold text-red-100 transition-colors"
+                    >
+                      <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                      <span>Reintentar</span>
+                    </button>
+                  )}
                 </div>
               </div>
             )}

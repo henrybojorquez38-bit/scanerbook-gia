@@ -8,7 +8,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const GEMINI_FREE_MODEL = 'gemini-4-hydrogen';
+const GEMINI_FREE_MODEL = 'gemini-3.5-flash-lite';
 
 let cachedAiClient: GoogleGenAI | null = null;
 
@@ -29,29 +29,6 @@ function getGeminiClient(): GoogleGenAI {
 interface ClientChatMessage {
   role: 'user' | 'assistant';
   text: string;
-}
-
-interface ChatSessionState {
-  steps: unknown[];
-  updatedAt: number;
-}
-
-const sessionStore = new Map<string, ChatSessionState>();
-const MAX_SESSIONS = 200;
-
-function pruneSessionStore() {
-  if (sessionStore.size <= MAX_SESSIONS) return;
-  let oldestKey: string | null = null;
-  let oldestTime = Infinity;
-  for (const [key, value] of sessionStore.entries()) {
-    if (value.updatedAt < oldestTime) {
-      oldestTime = value.updatedAt;
-      oldestKey = key;
-    }
-  }
-  if (oldestKey) {
-    sessionStore.delete(oldestKey);
-  }
 }
 
 function buildGiaSystemInstruction(contextArticleTitle?: string): string {
@@ -86,115 +63,249 @@ function isRetryableStatus(err: unknown): boolean {
   return msg.includes('timeout') || msg.includes('temporarily') || msg.includes('econnreset');
 }
 
-type CreateInteractionArgs = Parameters<GoogleGenAI['interactions']['create']>[0];
-type ModelInteractionInput = CreateInteractionArgs extends { input?: infer I } ? I : string;
+function mapGeminiError(err: unknown): { status: number; message: string } {
+  const rawMessage = err instanceof Error ? err.message : String(err);
 
-async function createInteractionWithRetry(
-  ai: GoogleGenAI,
-  args: {
-    input: unknown;
-    systemInstruction: string;
-  },
-  maxAttempts = 3
-) {
-  let lastError: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      return await ai.interactions.create({
-        model: GEMINI_FREE_MODEL,
-        input: args.input as ModelInteractionInput,
-        system_instruction: args.systemInstruction,
-        store: false,
-      });
-    } catch (err) {
-      lastError = err;
-      if (attempt < maxAttempts && isRetryableStatus(err)) {
-        const delayMs = 350 * Math.pow(2, attempt - 1);
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
-        continue;
-      }
-      throw err;
-    }
+  if (rawMessage === 'MISSING_GEMINI_API_KEY') {
+    return {
+      status: 503,
+      message:
+        'Falta configurar GEMINI_API_KEY en el servidor (Settings > Secrets en AI Studio).',
+    };
   }
-  throw lastError;
+
+  const errObj = err as { status?: number; code?: number; message?: string };
+  const status = errObj?.status ?? errObj?.code;
+
+  if (
+    status === 400 ||
+    status === 403 ||
+    rawMessage.includes('API_KEY_INVALID') ||
+    rawMessage.includes('PERMISSION_DENIED')
+  ) {
+    return {
+      status: 502,
+      message:
+        'La clave de Gemini en el servidor no es válida o no tiene permisos. Revisa GEMINI_API_KEY en Settings > Secrets.',
+    };
+  }
+
+  if (status === 429 || rawMessage.includes('RESOURCE_EXHAUSTED')) {
+    return {
+      status: 429,
+      message:
+        'Se alcanzó temporalmente el límite gratuito de solicitudes de Gemini. Espera unos segundos e inténtalo nuevamente.',
+    };
+  }
+
+  return {
+    status: 500,
+    message: 'Ocurrió un error al consultar a GIA en el servidor. Inténtalo nuevamente.',
+  };
+}
+
+function buildConversationInput(
+  message: string,
+  history: ClientChatMessage[]
+): string {
+  if (history.length === 0) {
+    return message;
+  }
+  const transcript = history
+    .map((m) => `${m.role === 'user' ? 'Usuario' : 'GIA'}: ${m.text.trim()}`)
+    .join('\n\n');
+  return `Contexto previo de la conversación:\n${transcript}\n\nMensaje actual del usuario:\n${message}`;
 }
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
+
+  app.use('/api', (_req: Request, res: Response, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    next();
+  });
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true, service: 'scanerbook GIA', model: GEMINI_FREE_MODEL });
   });
 
+  app.options('/api/gia-chat', (_req: Request, res: Response) => {
+    res.status(204).end();
+  });
+
   app.post('/api/gia-chat', async (req: Request, res: Response) => {
-    try {
-      const body = req.body as {
-        message?: unknown;
-        history?: unknown;
-        sessionId?: unknown;
-        contextArticleTitle?: unknown;
-      };
+    const body = req.body as {
+      message?: unknown;
+      history?: unknown;
+      stream?: unknown;
+      contextArticleTitle?: unknown;
+    };
 
-      const message = typeof body?.message === 'string' ? body.message.trim() : '';
-      if (!message) {
-        res.status(400).json({ error: 'Escribe un mensaje para conversar con GIA.' });
+    const message = typeof body?.message === 'string' ? body.message.trim() : '';
+    if (!message) {
+      res.status(400).json({ error: 'Escribe un mensaje para conversar con GIA.' });
+      return;
+    }
+    if (message.length > 4000) {
+      res.status(400).json({ error: 'El mensaje es demasiado largo (máximo 4000 caracteres).' });
+      return;
+    }
+
+    const contextArticleTitle =
+      typeof body?.contextArticleTitle === 'string'
+        ? body.contextArticleTitle.trim().slice(0, 140)
+        : undefined;
+
+    const rawHistory: ClientChatMessage[] = Array.isArray(body?.history)
+      ? body.history
+          .filter(
+            (item): item is ClientChatMessage =>
+              Boolean(item) &&
+              typeof item === 'object' &&
+              ((item as ClientChatMessage).role === 'user' ||
+                (item as ClientChatMessage).role === 'assistant') &&
+              typeof (item as ClientChatMessage).text === 'string' &&
+              (item as ClientChatMessage).text.trim().length > 0
+          )
+          .slice(-10)
+      : [];
+
+    const wantsStream =
+      body?.stream === true ||
+      String(req.headers.accept ?? '').includes('text/event-stream');
+
+    const interactionInput = buildConversationInput(message, rawHistory);
+    const systemInstruction = buildGiaSystemInstruction(contextArticleTitle);
+
+    if (wantsStream) {
+      let ai: GoogleGenAI;
+      try {
+        ai = getGeminiClient();
+      } catch (err) {
+        const mapped = mapGeminiError(err);
+        res.status(mapped.status).json({ error: mapped.message });
         return;
       }
-      if (message.length > 4000) {
-        res.status(400).json({ error: 'El mensaje es demasiado largo (máximo 4000 caracteres).' });
-        return;
-      }
 
-      const sessionId =
-        typeof body?.sessionId === 'string' && body.sessionId.trim().length <= 120
-          ? body.sessionId.trim()
-          : '';
-      const contextArticleTitle =
-        typeof body?.contextArticleTitle === 'string'
-          ? body.contextArticleTitle.trim().slice(0, 140)
-          : undefined;
+      res.status(200);
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders();
 
-      const rawHistory: ClientChatMessage[] = Array.isArray(body?.history)
-        ? body.history
-            .filter(
-              (item): item is ClientChatMessage =>
-                Boolean(item) &&
-                typeof item === 'object' &&
-                ((item as ClientChatMessage).role === 'user' ||
-                  (item as ClientChatMessage).role === 'assistant') &&
-                typeof (item as ClientChatMessage).text === 'string' &&
-                (item as ClientChatMessage).text.trim().length > 0
-            )
-            .slice(-12)
-        : [];
-
-      const ai = getGeminiClient();
-      const systemInstruction = buildGiaSystemInstruction(contextArticleTitle);
-
-      const existingSession = sessionId ? sessionStore.get(sessionId) : undefined;
-      let interactionInput: unknown;
-
-      if (existingSession && existingSession.steps.length > 0) {
-        interactionInput = [
-          ...existingSession.steps,
-          { type: 'user_input', content: [{ type: 'text', text: message }] },
-        ];
-      } else if (rawHistory.length > 0) {
-        const transcript = rawHistory
-          .map((m) => `${m.role === 'user' ? 'Usuario' : 'GIA'}: ${m.text.trim()}`)
-          .join('\n\n');
-        interactionInput = `Contexto previo de la conversación:\n${transcript}\n\nMensaje actual del usuario:\n${message}`;
-      } else {
-        interactionInput = message;
-      }
-
-      const interaction = await createInteractionWithRetry(ai, {
-        input: interactionInput,
-        systemInstruction,
+      let closed = false;
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          closed = true;
+        }
       });
 
-      const replyText = interaction.output_text?.trim();
+      const sendSse = (payload: Record<string, unknown>) => {
+        if (closed || res.writableEnded) return;
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      };
+
+      // Send immediate comment + periodic heartbeat so gateways never time out waiting for first byte
+      res.write(': connected\n\n');
+      const heartbeat = setInterval(() => {
+        if (!closed && !res.writableEnded) {
+          res.write(': ping\n\n');
+        }
+      }, 4000);
+
+      try {
+        let emittedChars = 0;
+
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          try {
+            const stream = await ai.interactions.create({
+              model: GEMINI_FREE_MODEL,
+              input: interactionInput,
+              system_instruction: systemInstruction,
+              stream: true,
+              store: false,
+            });
+
+            for await (const event of stream) {
+              if (closed) break;
+              if (
+                event.event_type === 'step.delta' &&
+                event.delta.type === 'text' &&
+                event.delta.text
+              ) {
+                emittedChars += event.delta.text.length;
+                sendSse({ type: 'delta', text: event.delta.text });
+              }
+            }
+            break;
+          } catch (err) {
+            if (attempt === 1 && emittedChars === 0 && isRetryableStatus(err) && !closed) {
+              await new Promise((resolve) => setTimeout(resolve, 350));
+              continue;
+            }
+            throw err;
+          }
+        }
+
+        if (!closed && !res.writableEnded) {
+          if (emittedChars === 0) {
+            sendSse({
+              type: 'error',
+              error: 'GIA no devolvió texto en esta respuesta. Inténtalo de nuevo.',
+            });
+          } else {
+            sendSse({ type: 'done', model: GEMINI_FREE_MODEL });
+          }
+        }
+      } catch (err) {
+        console.error('[api/gia-chat] Stream error calling Gemini:', err);
+        if (!closed && !res.writableEnded) {
+          const mapped = mapGeminiError(err);
+          sendSse({ type: 'error', error: mapped.message });
+        }
+      } finally {
+        clearInterval(heartbeat);
+        if (!res.writableEnded) {
+          res.end();
+        }
+      }
+      return;
+    }
+
+    try {
+      const ai = getGeminiClient();
+      let lastError: unknown;
+      let interaction: Awaited<ReturnType<GoogleGenAI['interactions']['create']>> | null = null;
+
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          interaction = await ai.interactions.create({
+            model: GEMINI_FREE_MODEL,
+            input: interactionInput,
+            system_instruction: systemInstruction,
+            store: false,
+          });
+          break;
+        } catch (err) {
+          lastError = err;
+          if (attempt < 2 && isRetryableStatus(err)) {
+            await new Promise((resolve) => setTimeout(resolve, 350));
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      if (!interaction) {
+        throw lastError ?? new Error('No interaction returned');
+      }
+
+      const replyText =
+        'output_text' in interaction ? interaction.output_text?.trim() : undefined;
       if (!replyText) {
         res.status(502).json({
           error: 'GIA no devolvió texto en esta respuesta. Inténtalo de nuevo.',
@@ -202,77 +313,14 @@ async function startServer() {
         return;
       }
 
-      if (sessionId) {
-        const baseSteps =
-          existingSession && existingSession.steps.length > 0
-            ? existingSession.steps
-            : [{ type: 'user_input', content: [{ type: 'text', text: message }] }];
-
-        const nextSteps =
-          existingSession && existingSession.steps.length > 0
-            ? [
-                ...baseSteps,
-                { type: 'user_input', content: [{ type: 'text', text: message }] },
-                ...(interaction.steps ?? []),
-              ]
-            : [
-                {
-                  type: 'user_input',
-                  content: [
-                    {
-                      type: 'text',
-                      text: typeof interactionInput === 'string' ? interactionInput : message,
-                    },
-                  ],
-                },
-                ...(interaction.steps ?? []),
-              ];
-
-        sessionStore.set(sessionId, {
-          steps: nextSteps.slice(-28),
-          updatedAt: Date.now(),
-        });
-        pruneSessionStore();
-      }
-
       res.json({
         reply: replyText,
         model: GEMINI_FREE_MODEL,
       });
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-
-      if (message === 'MISSING_GEMINI_API_KEY') {
-        res.status(503).json({
-          error:
-            'Falta configurar GEMINI_API_KEY en el servidor (Settings > Secrets en AI Studio).',
-        });
-        return;
-      }
-
-      const errObj = err as { status?: number; code?: number; message?: string };
-      const status = errObj?.status ?? errObj?.code;
-
-      if (status === 400 || status === 403 || message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED')) {
-        res.status(502).json({
-          error:
-            'La clave de Gemini en el servidor no es válida o no tiene permisos. Revisa GEMINI_API_KEY en Settings > Secrets.',
-        });
-        return;
-      }
-
-      if (status === 429 || message.includes('RESOURCE_EXHAUSTED')) {
-        res.status(429).json({
-          error:
-            'Se alcanzó temporalmente el límite gratuito de solicitudes de Gemini. Espera unos segundos e inténtalo nuevamente.',
-        });
-        return;
-      }
-
       console.error('[api/gia-chat] Error calling Gemini:', err);
-      res.status(500).json({
-        error: 'Ocurrió un error al consultar a GIA en el servidor. Inténtalo nuevamente.',
-      });
+      const mapped = mapGeminiError(err);
+      res.status(mapped.status).json({ error: mapped.message });
     }
   });
 
