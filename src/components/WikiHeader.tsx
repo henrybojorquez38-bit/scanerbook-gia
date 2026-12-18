@@ -599,6 +599,20 @@ export const WikiHeader: React.FC<WikiHeaderProps> = ({
                       </a>
 
                       <a
+                        href="https://dragon-way-academy.ai.studio/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() => setUserMenuOpen(false)}
+                        className="w-full flex items-center justify-between py-2 px-2.5 rounded text-left transition-colors border border-[var(--wiki-accent)]/30 bg-[var(--wiki-accent)]/10 hover:bg-[var(--wiki-accent)]/20 text-[var(--wiki-text)]"
+                      >
+                        <span className="inline-flex items-center gap-2.5 font-medium text-[var(--wiki-accent)]">
+                          <BookOpen className="w-4 h-4 text-[#00f5c4] shrink-0" aria-hidden="true" />
+                          <span>studio de artes marciales</span>
+                        </span>
+                        <ExternalLink className="w-3.5 h-3.5 text-[var(--wiki-text-muted)] shrink-0" aria-hidden="true" />
+                      </a>
+
+                      <a
                         href="https://aistudio.google.com/u/1/apps/e8819793-dfb1-4fa2-960d-7035872b6e9c?showPreview=true&showAssistant=true"
                         target="_blank"
                         rel="noopener noreferrer"
